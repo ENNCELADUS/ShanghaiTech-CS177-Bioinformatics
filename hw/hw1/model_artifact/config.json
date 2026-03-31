@@ -1,0 +1,14 @@
+{
+  "batch_size": 128,
+  "best_epoch": 17,
+  "channels": [
+    32,
+    64,
+    128
+  ],
+  "device_preference": "mps",
+  "dropout": 0.3,
+  "lr": 0.001,
+  "use_class_weights": true,
+  "weight_decay": 0.0001
+}

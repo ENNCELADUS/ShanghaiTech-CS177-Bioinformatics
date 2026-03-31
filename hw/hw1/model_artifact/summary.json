@@ -1,0 +1,7 @@
+{
+  "best_epoch": 17,
+  "device_used": "mps",
+  "num_hidden_samples": 3421,
+  "num_labeled_samples": 13671,
+  "trained_on_full_labeled_pool": true
+}

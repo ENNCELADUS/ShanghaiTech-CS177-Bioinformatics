@@ -1,0 +1,28 @@
+{
+  "best_epoch": 17,
+  "best_val_acc": 0.9307654802535349,
+  "best_val_loss": 0.2620718152798541,
+  "class_names": [
+    "basophil",
+    "eosinophil",
+    "erythroblast",
+    "immature granulocytes",
+    "lymphocyte",
+    "monocyte",
+    "neutrophil",
+    "platelet"
+  ],
+  "device_used": "mps",
+  "normalization_mean": [
+    0.8154056072235107,
+    0.6683567762374878,
+    0.6949887871742249
+  ],
+  "normalization_std": [
+    0.21518142521381378,
+    0.24127142131328583,
+    0.11758873611688614
+  ],
+  "num_train_samples": 11620,
+  "num_val_samples": 2051
+}

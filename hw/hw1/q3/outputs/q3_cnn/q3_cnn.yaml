@@ -1,0 +1,35 @@
+seed: 177
+
+device:
+  preference: mps
+
+data:
+  labeled_npz: ../../data/hw1_q3_labeled.npz
+  hidden_npz: ../../data/hw1_q3_hidden_test.npz
+
+split:
+  val_ratio: 0.15
+
+model:
+  channels: [32, 64, 128]
+  dropout: 0.3
+
+training:
+  batch_size: 128
+  num_workers: 0
+  epochs: 25
+  early_stopping_patience: 6
+  lr: 0.001
+  weight_decay: 0.0001
+  use_class_weights: true
+
+augmentation:
+  horizontal_flip: 0.5
+  vertical_flip: 0.5
+  rotation_degrees: 15
+  translate: 0.1
+
+artifacts:
+  experiment_name: q3_cnn
+  run_output_dir: ../outputs
+  final_artifact_dir: ../../

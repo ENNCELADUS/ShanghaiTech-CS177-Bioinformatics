@@ -1,0 +1,22 @@
+{
+  "class_names": [
+    "basophil",
+    "eosinophil",
+    "erythroblast",
+    "immature granulocytes",
+    "lymphocyte",
+    "monocyte",
+    "neutrophil",
+    "platelet"
+  ],
+  "mean": [
+    0.8198984265327454,
+    0.6686074733734131,
+    0.6968606114387512
+  ],
+  "std": [
+    0.21614237129688263,
+    0.2417900711297989,
+    0.11724308878183365
+  ]
+}
