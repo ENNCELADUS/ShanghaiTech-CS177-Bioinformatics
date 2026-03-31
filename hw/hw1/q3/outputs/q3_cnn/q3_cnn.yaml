@@ -11,23 +11,34 @@ split:
   val_ratio: 0.15
 
 model:
-  channels: [32, 64, 128]
-  dropout: 0.3
+  stem_channels: 32
+  stage_channels: [32, 64, 128, 256]
+  blocks_per_stage: [2, 2, 2, 2]
+  dropout: 0.35
 
 training:
   batch_size: 128
   num_workers: 0
-  epochs: 25
-  early_stopping_patience: 6
-  lr: 0.001
-  weight_decay: 0.0001
+  epochs: 32
+  early_stopping_patience: 8
+  lr: 0.0007
+  weight_decay: 0.0003
   use_class_weights: true
 
 augmentation:
   horizontal_flip: 0.5
   vertical_flip: 0.5
-  rotation_degrees: 15
-  translate: 0.1
+  rotation_degrees: 20
+  translate: 0.15
+  scale_min: 0.9
+  scale_max: 1.1
+  shear_degrees: 8
+  brightness: 0.2
+  contrast: 0.2
+  saturation: 0.15
+  random_erasing_p: 0.25
+  erase_scale_min: 0.02
+  erase_scale_max: 0.12
 
 artifacts:
   experiment_name: q3_cnn

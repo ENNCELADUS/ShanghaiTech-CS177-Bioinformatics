@@ -1,7 +1,7 @@
 {
-  "best_epoch": 17,
-  "best_val_acc": 0.9307654802535349,
-  "best_val_loss": 0.2620718152798541,
+  "best_epoch": 27,
+  "best_val_acc": 0.9439297903461726,
+  "best_val_loss": 0.19226749443691105,
   "class_names": [
     "basophil",
     "eosinophil",

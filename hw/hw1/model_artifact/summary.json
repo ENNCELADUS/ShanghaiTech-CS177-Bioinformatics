@@ -1,5 +1,5 @@
 {
-  "best_epoch": 17,
+  "best_epoch": 27,
   "device_used": "mps",
   "num_hidden_samples": 3421,
   "num_labeled_samples": 13671,

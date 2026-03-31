@@ -13,6 +13,7 @@ from torch import nn
 from torch.optim import AdamW
 from torch.optim.lr_scheduler import ReduceLROnPlateau
 from torch.utils.data import DataLoader
+from tqdm.auto import tqdm
 
 from .artifacts import export_predictions, plot_training_curve, save_json, save_train_log
 from .config import load_config, resolve_path
@@ -44,8 +45,12 @@ def set_seed(seed: int) -> None:
 
 def get_device(preference: str) -> torch.device:
     preference = preference.lower()
+    if preference == "cuda" and torch.cuda.is_available():
+        return torch.device("cuda")
     if preference == "mps" and torch.backends.mps.is_available():
         return torch.device("mps")
+    if torch.cuda.is_available():
+        return torch.device("cuda")
     return torch.device("cpu")
 
 
@@ -69,6 +74,9 @@ def run_epoch(
     criterion: nn.Module,
     device: torch.device,
     optimizer: torch.optim.Optimizer | None,
+    epoch: int,
+    total_epochs: int,
+    stage_name: str,
 ) -> tuple[float, float]:
     training = optimizer is not None
     model.train(training)
@@ -77,7 +85,13 @@ def run_epoch(
     total_correct = 0
     total_examples = 0
 
-    for batch in loader:
+    progress = tqdm(
+        loader,
+        desc=f"{stage_name} epoch {epoch}/{total_epochs}",
+        leave=False,
+        dynamic_ncols=True,
+    )
+    for batch in progress:
         images = batch["image"].to(device)
         labels = batch["label"].to(device)
 
@@ -95,6 +109,10 @@ def run_epoch(
         total_loss += float(loss.item()) * batch_size
         total_correct += int((logits.argmax(dim=1) == labels).sum().item())
         total_examples += batch_size
+        progress.set_postfix(
+            loss=f"{(total_loss / total_examples):.4f}",
+            acc=f"{(total_correct / total_examples):.4f}",
+        )
 
     return total_loss / total_examples, total_correct / total_examples
 
@@ -184,10 +202,34 @@ def train_validation_run(config: dict[str, Any], run_dir: Path) -> tuple[pd.Data
     best: BestCheckpoint | None = None
     epochs_without_improvement = 0
     best_checkpoint_path = run_dir / "best_validation_checkpoint.pt"
+    total_epochs = int(training_cfg["epochs"])
+    epoch_progress = tqdm(
+        range(1, total_epochs + 1),
+        desc="validation training",
+        dynamic_ncols=True,
+    )
 
-    for epoch in range(1, int(training_cfg["epochs"]) + 1):
-        train_loss, train_acc = run_epoch(model, train_loader, criterion, device, optimizer)
-        val_loss, val_acc = run_epoch(model, val_loader, criterion, device, optimizer=None)
+    for epoch in epoch_progress:
+        train_loss, train_acc = run_epoch(
+            model,
+            train_loader,
+            criterion,
+            device,
+            optimizer,
+            epoch=epoch,
+            total_epochs=total_epochs,
+            stage_name="train",
+        )
+        val_loss, val_acc = run_epoch(
+            model,
+            val_loader,
+            criterion,
+            device,
+            optimizer=None,
+            epoch=epoch,
+            total_epochs=total_epochs,
+            stage_name="val",
+        )
         scheduler.step(val_loss)
 
         is_best = is_better_candidate(val_acc, val_loss, best)
@@ -224,6 +266,13 @@ def train_validation_run(config: dict[str, Any], run_dir: Path) -> tuple[pd.Data
                 "lr": optimizer.param_groups[0]["lr"],
                 "is_best": is_best,
             }
+        )
+        epoch_progress.set_postfix(
+            train_loss=f"{train_loss:.4f}",
+            train_acc=f"{train_acc:.4f}",
+            val_loss=f"{val_loss:.4f}",
+            val_acc=f"{val_acc:.4f}",
+            best_epoch=best.epoch if best is not None else epoch,
         )
 
         if epochs_without_improvement >= int(training_cfg["early_stopping_patience"]):
@@ -284,8 +333,23 @@ def retrain_full_and_export(
     criterion = nn.CrossEntropyLoss(weight=class_weights)
     optimizer = AdamW(model.parameters(), lr=float(training_cfg["lr"]), weight_decay=float(training_cfg["weight_decay"]))
 
-    for _epoch in range(1, best_epoch + 1):
-        run_epoch(model, full_loader, criterion, device, optimizer)
+    full_progress = tqdm(
+        range(1, best_epoch + 1),
+        desc="full-data retrain",
+        dynamic_ncols=True,
+    )
+    for epoch in full_progress:
+        train_loss, train_acc = run_epoch(
+            model,
+            full_loader,
+            criterion,
+            device,
+            optimizer,
+            epoch=epoch,
+            total_epochs=best_epoch,
+            stage_name="full-train",
+        )
+        full_progress.set_postfix(train_loss=f"{train_loss:.4f}", train_acc=f"{train_acc:.4f}")
 
     final_artifact_dir.mkdir(parents=True, exist_ok=True)
     torch.save(
@@ -343,6 +407,8 @@ def run_training_from_config(config_path: str | Path) -> dict[str, Any]:
     experiment_name = str(config["artifacts"]["experiment_name"])
     run_dir = run_output_dir / experiment_name
     run_dir.mkdir(parents=True, exist_ok=True)
+    selected_device = get_device(config["device"]["preference"])
+    print(f"[q3] running on device: {selected_device}")
 
     history, summary, best, _mean, _std = train_validation_run(config, run_dir)
 
