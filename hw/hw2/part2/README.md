@@ -10,6 +10,8 @@ interaction link prediction and export a valid `predictions.csv`.
   features, and `predictions.csv` validation.
 - `train.py` - NCN-style GNN model, training loop, threshold selection, final
   retraining, and hidden-test export.
+- `hw2_part2_gnn.ipynb` - released assignment notebook retained with the runnable
+  project files.
 - `data/ppi_labeled.npz` - labeled query pairs.
 - `data/ppi_hidden_test.npz` - hidden-test query pairs.
 - `tests/` - unittest suite covering data utilities, model behavior, and a tiny
