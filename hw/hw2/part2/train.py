@@ -73,7 +73,43 @@ def _normalized_sparse_adjacency(graph: prepare.PositiveGraph, device: torch.dev
         ).coalesce()
 
 
-def common_neighbor_mean(z: torch.Tensor, pairs: torch.Tensor, graph: prepare.PositiveGraph) -> torch.Tensor:
+def _mean_sparse_adjacency(graph: prepare.PositiveGraph, device: torch.device) -> torch.Tensor:
+    rows = []
+    cols = []
+    vals = []
+    for u, neighbors in enumerate(graph.neighbors):
+        if not neighbors:
+            continue
+        weight = 1.0 / len(neighbors)
+        for v in neighbors:
+            rows.append(u)
+            cols.append(v)
+            vals.append(weight)
+    if not rows:
+        idx = torch.empty((2, 0), dtype=torch.long, device=device)
+        values = torch.empty((0,), dtype=torch.float32, device=device)
+    else:
+        idx = torch.tensor([rows, cols], dtype=torch.long, device=device)
+        values = torch.tensor(vals, dtype=torch.float32, device=device)
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message="Sparse invariant checks are implicitly disabled.*")
+        return torch.sparse_coo_tensor(
+            idx,
+            values,
+            (graph.num_nodes, graph.num_nodes),
+            device=device,
+            check_invariants=True,
+        ).coalesce()
+
+
+def common_neighbor_aggregate(
+    z: torch.Tensor,
+    pairs: torch.Tensor,
+    graph: prepare.PositiveGraph,
+    mode: str = "mean",
+) -> torch.Tensor:
+    if mode not in {"mean", "sum", "ra", "aa"}:
+        raise ValueError(f"unknown common-neighbor aggregation mode: {mode}")
     rows = []
     zero = z.new_zeros(z.size(1))
     for u_raw, v_raw in pairs.detach().cpu().tolist():
@@ -83,8 +119,28 @@ def common_neighbor_mean(z: torch.Tensor, pairs: torch.Tensor, graph: prepare.Po
             rows.append(zero)
         else:
             idx = torch.tensor(sorted(common), dtype=torch.long, device=z.device)
-            rows.append(z.index_select(0, idx).mean(dim=0))
+            selected = z.index_select(0, idx)
+            if mode == "sum":
+                rows.append(selected.sum(dim=0))
+            elif mode == "mean":
+                rows.append(selected.mean(dim=0))
+            else:
+                degrees = torch.tensor(
+                    [float(graph.degrees[node]) for node in sorted(common)],
+                    dtype=z.dtype,
+                    device=z.device,
+                ).clamp_min(1.0)
+                if mode == "aa":
+                    weights = 1.0 / torch.log(degrees.clamp_min(2.0))
+                else:
+                    weights = 1.0 / degrees
+                weights = weights / weights.sum().clamp_min(1e-8)
+                rows.append((selected * weights.unsqueeze(1)).sum(dim=0))
     return torch.stack(rows, dim=0)
+
+
+def common_neighbor_mean(z: torch.Tensor, pairs: torch.Tensor, graph: prepare.PositiveGraph) -> torch.Tensor:
+    return common_neighbor_aggregate(z, pairs, graph, mode="mean")
 
 
 class NCNLinkPredictor(nn.Module):
@@ -95,17 +151,40 @@ class NCNLinkPredictor(nn.Module):
         hidden_dim: int = 128,
         structural_dim: int = prepare.STRUCTURAL_FEATURE_DIM,
         dropout: float = 0.2,
+        encoder_dropout: float | None = None,
+        decoder_dropout: float | None = None,
+        common_neighbor_mode: str = "mean",
+        encoder_type: str = "gcn",
+        pair_mode: str = "ordered",
     ):
         super().__init__()
+        if common_neighbor_mode not in {"mean", "sum", "ra", "aa"}:
+            raise ValueError(f"unknown common-neighbor aggregation mode: {common_neighbor_mode}")
+        if encoder_type not in {"gcn", "sage"}:
+            raise ValueError(f"unknown encoder type: {encoder_type}")
+        if pair_mode not in {"ordered", "symmetric"}:
+            raise ValueError(f"unknown pair representation mode: {pair_mode}")
+        self.common_neighbor_mode = common_neighbor_mode
+        self.encoder_type = encoder_type
+        self.pair_mode = pair_mode
+        encoder_dropout = dropout if encoder_dropout is None else encoder_dropout
+        decoder_dropout = dropout if decoder_dropout is None else decoder_dropout
         self.embedding = nn.Embedding(num_nodes, embedding_dim)
         self.gcn1 = nn.Linear(embedding_dim, hidden_dim)
         self.gcn2 = nn.Linear(hidden_dim, embedding_dim)
-        self.dropout = nn.Dropout(dropout)
-        pair_dim = embedding_dim * 5 + structural_dim
+        self.sage_self1 = nn.Linear(embedding_dim, hidden_dim)
+        self.sage_neigh1 = nn.Linear(embedding_dim, hidden_dim)
+        self.sage_self2 = nn.Linear(hidden_dim, embedding_dim)
+        self.sage_neigh2 = nn.Linear(hidden_dim, embedding_dim)
+        self.encoder_dropout = nn.Dropout(encoder_dropout)
+        if pair_mode == "symmetric":
+            pair_dim = embedding_dim * 4 + structural_dim
+        else:
+            pair_dim = embedding_dim * 5 + structural_dim
         self.decoder = nn.Sequential(
             nn.Linear(pair_dim, hidden_dim),
             nn.ReLU(),
-            nn.Dropout(dropout),
+            nn.Dropout(decoder_dropout),
             nn.Linear(hidden_dim, hidden_dim // 2),
             nn.ReLU(),
             nn.Linear(hidden_dim // 2, 1),
@@ -122,18 +201,26 @@ class NCNLinkPredictor(nn.Module):
                     nn.init.zeros_(module.bias)
 
     def encode(self, graph: prepare.PositiveGraph, device: torch.device) -> torch.Tensor:
-        key = (id(graph), str(device), len(graph.edges))
+        key = (id(graph), str(device), len(graph.edges), self.encoder_type)
         adj = self._adj_cache.get(key)
         if adj is None:
-            adj = _normalized_sparse_adjacency(graph, device)
+            if self.encoder_type == "sage":
+                adj = _mean_sparse_adjacency(graph, device)
+            else:
+                adj = _normalized_sparse_adjacency(graph, device)
             self._adj_cache[key] = adj
         x = self.embedding.weight
+        if self.encoder_type == "sage":
+            neigh = torch.sparse.mm(adj, x)
+            h = F.relu(self.sage_self1(x) + self.sage_neigh1(neigh))
+            h = self.encoder_dropout(h)
+            neigh = torch.sparse.mm(adj, h)
+            return self.sage_self2(h) + self.sage_neigh2(neigh)
         h = torch.sparse.mm(adj, x)
         h = F.relu(self.gcn1(h))
-        h = self.dropout(h)
+        h = self.encoder_dropout(h)
         h = torch.sparse.mm(adj, h)
-        h = self.gcn2(h)
-        return h
+        return self.gcn2(h)
 
     def forward(
         self,
@@ -147,8 +234,11 @@ class NCNLinkPredictor(nn.Module):
         v = pairs[:, 1]
         zu = z.index_select(0, u)
         zv = z.index_select(0, v)
-        cn = common_neighbor_mean(z, pairs, graph)
-        rep = torch.cat([zu, zv, zu * zv, torch.abs(zu - zv), cn, structural], dim=1)
+        cn = common_neighbor_aggregate(z, pairs, graph, mode=self.common_neighbor_mode)
+        if self.pair_mode == "symmetric":
+            rep = torch.cat([zu + zv, zu * zv, torch.abs(zu - zv), cn, structural], dim=1)
+        else:
+            rep = torch.cat([zu, zv, zu * zv, torch.abs(zu - zv), cn, structural], dim=1)
         return self.decoder(rep).squeeze(-1)
 
 
@@ -236,6 +326,12 @@ def _fit_model(
     seed: int,
     embedding_dim: int,
     hidden_dim: int,
+    dropout: float,
+    encoder_dropout: float | None,
+    decoder_dropout: float | None,
+    common_neighbor_mode: str,
+    encoder_type: str,
+    pair_mode: str,
     epochs: int,
     batch_size: int,
     lr: float,
@@ -248,6 +344,12 @@ def _fit_model(
         embedding_dim=embedding_dim,
         hidden_dim=hidden_dim,
         structural_dim=prepare.STRUCTURAL_FEATURE_DIM,
+        dropout=dropout,
+        encoder_dropout=encoder_dropout,
+        decoder_dropout=decoder_dropout,
+        common_neighbor_mode=common_neighbor_mode,
+        encoder_type=encoder_type,
+        pair_mode=pair_mode,
     ).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
     pairs = _to_tensor(pairs_np, torch.long, device)
@@ -265,6 +367,12 @@ def run_pipeline(
     val_frac: float = 0.2,
     embedding_dim: int = 64,
     hidden_dim: int = 128,
+    dropout: float = 0.2,
+    encoder_dropout: float | None = None,
+    decoder_dropout: float | None = None,
+    common_neighbor_mode: str = "mean",
+    encoder_type: str = "gcn",
+    pair_mode: str = "ordered",
     epochs: int = 60,
     final_epochs: int = 80,
     batch_size: int = 4096,
@@ -290,19 +398,25 @@ def run_pipeline(
     val_features = prepare.compute_structural_features(val_pairs, train_graph)
     train_features, val_features = _standardize_features(train_features, val_features)
 
-    model = NCNLinkPredictor(
-        num_nodes=data.num_nodes,
-        embedding_dim=embedding_dim,
-        hidden_dim=hidden_dim,
-        structural_dim=prepare.STRUCTURAL_FEATURE_DIM,
-    ).to(device)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
     train_pairs_t = _to_tensor(train_pairs, torch.long, device)
     train_labels_t = _to_tensor(train_labels.astype(np.float32), torch.float32, device)
     train_features_t = _to_tensor(train_features, torch.float32, device)
     val_pairs_t = _to_tensor(val_pairs, torch.long, device)
     val_features_t = _to_tensor(val_features, torch.float32, device)
 
+    model = NCNLinkPredictor(
+        num_nodes=data.num_nodes,
+        embedding_dim=embedding_dim,
+        hidden_dim=hidden_dim,
+        structural_dim=prepare.STRUCTURAL_FEATURE_DIM,
+        dropout=dropout,
+        encoder_dropout=encoder_dropout,
+        decoder_dropout=decoder_dropout,
+        common_neighbor_mode=common_neighbor_mode,
+        encoder_type=encoder_type,
+        pair_mode=pair_mode,
+    ).to(device)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
     best_state = copy.deepcopy(model.state_dict())
     threshold = 0.5
     val_acc = -1.0
@@ -348,6 +462,12 @@ def run_pipeline(
         seed=seed + 1,
         embedding_dim=embedding_dim,
         hidden_dim=hidden_dim,
+        dropout=dropout,
+        encoder_dropout=encoder_dropout,
+        decoder_dropout=decoder_dropout,
+        common_neighbor_mode=common_neighbor_mode,
+        encoder_type=encoder_type,
+        pair_mode=pair_mode,
         epochs=final_epochs,
         batch_size=batch_size,
         lr=lr,
@@ -396,7 +516,15 @@ def main() -> None:
     parser.add_argument("--final-epochs", type=int, default=80)
     parser.add_argument("--embedding-dim", type=int, default=64)
     parser.add_argument("--hidden-dim", type=int, default=128)
+    parser.add_argument("--dropout", type=float, default=0.2)
+    parser.add_argument("--encoder-dropout", type=float, default=None)
+    parser.add_argument("--decoder-dropout", type=float, default=None)
+    parser.add_argument("--common-neighbor-mode", choices=["mean", "sum", "ra", "aa"], default="mean")
+    parser.add_argument("--encoder-type", choices=["gcn", "sage"], default="gcn")
+    parser.add_argument("--pair-mode", choices=["ordered", "symmetric"], default="ordered")
     parser.add_argument("--batch-size", type=int, default=4096)
+    parser.add_argument("--lr", type=float, default=1e-3)
+    parser.add_argument("--weight-decay", type=float, default=1e-4)
     parser.add_argument("--device", default=None)
     args = parser.parse_args()
     run_pipeline(
@@ -406,7 +534,15 @@ def main() -> None:
         final_epochs=args.final_epochs,
         embedding_dim=args.embedding_dim,
         hidden_dim=args.hidden_dim,
+        dropout=args.dropout,
+        encoder_dropout=args.encoder_dropout,
+        decoder_dropout=args.decoder_dropout,
+        common_neighbor_mode=args.common_neighbor_mode,
+        encoder_type=args.encoder_type,
+        pair_mode=args.pair_mode,
         batch_size=args.batch_size,
+        lr=args.lr,
+        weight_decay=args.weight_decay,
         device_name=args.device,
     )
 
